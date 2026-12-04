@@ -325,6 +325,124 @@ describe LogStash::Outputs::OpenSearch do
     end
   end
 
+  context "per-document status log and metrics (Freshworks)" do
+    let(:required_keys) { %w[request_id document_id index status outcome attempt] }
+
+    let(:options) do
+      { "hosts" => "127.0.0.1:9999", "index" => "my-index", "document_id" => "%{foo}",
+        "manage_template" => false, "retry_initial_interval" => 1 }
+    end
+
+    let(:events) do
+      %w[bar1 bar2 bar3].each_with_index.map do |value, i|
+        event = ::LogStash::Event.new("foo" => value)
+        event.set("[@metadata][request_id]", "req-#{i + 1}")
+        event.set("[@metadata][product]", "freshdesk")
+        event.set("[@metadata][document]", "ticket")
+        event.set("[@metadata][account_id]", "42")
+        event
+      end
+    end
+
+    let(:info_messages) { [] }
+
+    # the JSON objects the output logged for each document
+    let(:status_lines) do
+      info_messages.select { |m| m.is_a?(String) && m.start_with?("{") }
+                   .map { |m| JSON.parse(m) }
+                   .select { |h| h["event"] == "document_status" }
+    end
+
+    before(:each) do
+      allow(subject.logger).to receive(:info) { |message, *_| info_messages << message }
+      allow(subject.logger).to receive(:warn)
+    end
+
+    def stub_bulk_responses(*responses)
+      allow(subject.client).to receive(:bulk_send).with(instance_of(StringIO), instance_of(Array)).and_return(*responses)
+    end
+
+    def item(status, error_type = nil)
+      body = { "_index" => "my-index", "_id" => "x", "status" => status }
+      body["error"] = { "type" => error_type, "reason" => "stub" } if error_type
+      { "index" => body }
+    end
+
+    context "a mixed batch: persisted, conflict, rejected mapping" do
+      before(:each) do
+        stub_bulk_responses({ "errors" => true, "items" => [item(200), item(409, "version_conflict_engine_exception"), item(400, "mapper_parsing_exception")] })
+        subject.multi_receive(events)
+      end
+
+      it "logs one JSON line per document with the required keys" do
+        expect(status_lines.size).to eq(3)
+        status_lines.each { |line| expect(line.keys).to include(*required_keys) }
+      end
+
+      it "reports request id, document id, index, status, outcome and attempt of each document" do
+        expect(status_lines.map { |l| l.values_at("request_id", "document_id", "index", "status", "outcome", "attempt") }).to eq([
+          ["req-1", "bar1", "my-index", 200, "persisted", 1],
+          ["req-2", "bar2", "my-index", 409, "dropped", 1],
+          ["req-3", "bar3", "my-index", 400, "dropped", 1]
+        ])
+      end
+
+      it "adds product, document and account_id from the event metadata, and the error type on failures" do
+        expect(status_lines.map { |l| l.values_at("product", "document", "account_id") }.uniq).to eq([["freshdesk", "ticket", "42"]])
+        expect(status_lines.map { |l| l["error"] }).to eq([nil, "version_conflict_engine_exception", "mapper_parsing_exception"])
+      end
+
+      it "counts every non-2xx response by code" do
+        code_metrics = subject.instance_variable_get(:@document_status_metrics)
+        # a spy is installed after the call, so assert on a second identical batch
+        allow(code_metrics).to receive(:increment)
+        stub_bulk_responses({ "errors" => true, "items" => [item(200), item(409), item(400)] })
+        subject.multi_receive(events)
+        expect(code_metrics).to have_received(:increment).with("409").once
+        expect(code_metrics).to have_received(:increment).with("400").once
+      end
+    end
+
+    context "a retryable failure" do
+      before(:each) do
+        stub_bulk_responses({ "errors" => true, "items" => [item(429, "es_rejected_execution_exception")] },
+                            { "errors" => false, "items" => [item(200)] })
+        subject.multi_receive([events.first])
+      end
+
+      it "logs retrying on the first attempt and persisted on the next, both with the same request id" do
+        expect(status_lines.map { |l| l.values_at("request_id", "status", "outcome", "attempt") }).to eq([
+          ["req-1", 429, "retrying", 1],
+          ["req-1", 200, "persisted", 2]
+        ])
+        status_lines.each { |line| expect(line.keys).to include(*required_keys) }
+      end
+    end
+
+    context "an all-success bulk" do
+      before(:each) do
+        stub_bulk_responses({ "errors" => false, "items" => [item(201), item(200), item(201)] })
+        subject.multi_receive(events)
+      end
+
+      it "logs every document as persisted with its own status" do
+        expect(status_lines.map { |l| l.values_at("request_id", "status", "outcome", "attempt") }).to eq([
+          ["req-1", 201, "persisted", 1], ["req-2", 200, "persisted", 1], ["req-3", 201, "persisted", 1]
+        ])
+      end
+    end
+
+    context "with document_status_log => false" do
+      let(:options) { super().merge("document_status_log" => false) }
+
+      it "logs no document_status line" do
+        stub_bulk_responses({ "errors" => true, "items" => [item(200), item(409), item(400)] })
+        subject.multi_receive(events)
+        expect(status_lines).to be_empty
+      end
+    end
+  end
+
   context '413 errors' do
     let(:payload_size) { subject.client.target_bulk_bytes + 1024 }
     let(:event) { ::LogStash::Event.new("message" => ("a" * payload_size ) ) }

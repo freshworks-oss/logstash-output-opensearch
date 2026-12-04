@@ -207,6 +207,10 @@ class LogStash::Outputs::OpenSearch < LogStash::Outputs::Base
   # The OpenSearch server major version to use when it's not available from the Healthcheck endpoint.
   config :default_server_major_version, :validate => :number
 
+  # Log one line per document with its request_id, HTTP status and outcome (persisted, dropped, retrying).
+  # Turn off to keep only the metrics when log volume is a concern.
+  config :document_status_log, :validate => :boolean, :default => true
+
   attr_reader :client
   attr_reader :default_index
   attr_reader :default_template_name
@@ -246,6 +250,8 @@ class LogStash::Outputs::OpenSearch < LogStash::Outputs::Base
 
     @bulk_request_metrics = metric.namespace(:bulk_requests)
     @document_level_metrics = metric.namespace(:documents)
+    @document_status_metrics = @document_level_metrics.namespace(:status)
+    @batch_metrics = metric.namespace(:batches)
   end
 
   # @override post-register when OpenSearch connection established

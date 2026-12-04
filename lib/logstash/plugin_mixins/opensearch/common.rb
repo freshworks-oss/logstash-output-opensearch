@@ -95,6 +95,9 @@ module LogStash; module PluginMixins; module OpenSearch
     end
 
     def retrying_submit(actions)
+      # per-batch counters, read by submit and reported once in the ensure below
+      Thread.current[:opensearch_batch_stats] = new_batch_stats(actions.size)
+
       # Initially we submit the full list of actions
       submit_actions = actions
 
@@ -120,6 +123,58 @@ module LogStash; module PluginMixins; module OpenSearch
         # Double the interval for the next time through to achieve exponential backoff
         sleep_interval = sleep_for_interval(sleep_interval)
       end
+    ensure
+      record_batch_metrics(Thread.current[:opensearch_batch_stats])
+      Thread.current[:opensearch_batch_stats] = nil
+    end
+
+    def new_batch_stats(documents)
+      { :documents => documents, :persisted => 0, :dropped => 0, :retried => nil, :attempts => 0 }
+    end
+
+    # Per-batch counters (batches.count/documents/with_failures). Empty batches, which Logstash hands to every
+    # output whose conditional matched nothing, are not counted.
+    # Never raises: a reporting problem must not affect indexing.
+    def record_batch_metrics(stats)
+      return if stats.nil? || stats[:documents] == 0
+      @batch_metrics.increment(:count)
+      @batch_metrics.increment(:documents, stats[:documents])
+      @batch_metrics.increment(:with_failures) if stats[:dropped] > 0 || (stats[:retried] || 0) > 0
+    rescue => e
+      @logger.warn("Unable to record batch metrics", message: e.message, exception: e.class)
+    end
+
+    # One line per document: which request it came from and what happened to it. request_id, product, document
+    # and account_id are the [@metadata] fields set by the pipeline ("none" when absent); one request can produce
+    # several documents, so the line also carries document_id and index. A document that is retried logs once
+    # per attempt.
+    # Never raises: a reporting problem must not affect indexing.
+    def log_document_status(stats, action, status, outcome, error = nil)
+      return unless @document_status_log
+      event = action.respond_to?(:event) ? action.event : nil
+      meta = lambda { |name| (event ? event.get("[@metadata][#{name}]") : nil) || "none" }
+      params = action[1] || {}
+      fields = { "event" => "document_status", "request_id" => meta.call("request_id"),
+                 "product" => meta.call("product"), "document" => meta.call("document"),
+                 "account_id" => meta.call("account_id"), "document_id" => params[:_id],
+                 "index" => params[:_index], "status" => status, "outcome" => outcome,
+                 "attempt" => (stats && stats[:attempts]) }
+      fields["error"] = error["type"] if error.is_a?(Hash) && error["type"]
+      @logger.info(LogStash::Json.dump(fields))
+    rescue => e
+      @logger.warn("Unable to report document status", message: e.message, exception: e.class)
+    end
+
+    # All-success bulk: every document was persisted; the per-item statuses are only read for the log line.
+    def log_persisted_documents(stats, actions, items)
+      return unless @document_status_log
+      actions.each_with_index do |action, idx|
+        item = (items && items.size == actions.size) ? items[idx] : nil
+        status = item ? (item.first[1] || {})["status"] : nil
+        log_document_status(stats, action, status, "persisted")
+      end
+    rescue => e
+      @logger.warn("Unable to report document status", message: e.message, exception: e.class)
     end
 
     def sleep_for_interval(sleep_interval)
@@ -155,6 +210,8 @@ module LogStash; module PluginMixins; module OpenSearch
     private
 
     def submit(actions)
+      stats = Thread.current[:opensearch_batch_stats]
+      stats[:attempts] += 1 if stats
       bulk_response = safe_bulk(actions)
 
       # If the response is nil that means we were in a retry loop
@@ -167,6 +224,8 @@ module LogStash; module PluginMixins; module OpenSearch
       else
         @bulk_request_metrics.increment(:successes)
         @document_level_metrics.increment(:successes, actions.size)
+        stats[:persisted] += actions.size if stats
+        log_persisted_documents(stats, actions, bulk_response["items"])
         return
       end
 
@@ -187,29 +246,43 @@ module LogStash; module PluginMixins; module OpenSearch
         action = actions[idx]
         action_params = action[1]
 
+        # per-document HTTP status of failed documents (documents.status.<code>); successes are in documents.successes
+        unless DOC_SUCCESS_CODES.include?(status)
+          @document_status_metrics.increment(status.to_s)
+        end
+
         # Retry logic: If it is success, we move on. If it is a failure, we have 3 paths:
         # - For 409, we log and drop. there is nothing we can do
         # - For a mapping error, we send to dead letter queue for a human to intervene at a later point.
         # - For everything else there's mastercard. Yep, and we retry indefinitely. This should fix #572 and other transient network issues
         if DOC_SUCCESS_CODES.include?(status)
           @document_level_metrics.increment(:successes)
+          stats[:persisted] += 1 if stats
+          log_document_status(stats, action, status, "persisted")
           next
         elsif DOC_CONFLICT_CODE == status
           @document_level_metrics.increment(:non_retryable_failures)
+          stats[:dropped] += 1 if stats
+          log_document_status(stats, action, status, "dropped", error)
           @logger.warn "Failed action", status: status, action: action, response: response if log_failure_type?(error)
           next
         elsif DOC_DLQ_CODES.include?(status)
           handle_dlq_status("Could not index event to OpenSearch.", action, status, response)
           @document_level_metrics.increment(:non_retryable_failures)
+          stats[:dropped] += 1 if stats
+          log_document_status(stats, action, status, "dropped", error)
           next
         else
           # only log what the user whitelisted
           @document_level_metrics.increment(:retryable_failures)
+          log_document_status(stats, action, status, "retrying", error)
           @logger.info "Retrying failed action", status: status, action: action, error: error if log_failure_type?(error)
           actions_to_retry << action
         end
       end
 
+      # documents that needed a retry after the first attempt
+      stats[:retried] ||= actions_to_retry.size if stats
       actions_to_retry
     end
 

@@ -11,7 +11,7 @@ signing_key_path = "gem-private_key.pem"
 
 Gem::Specification.new do |s|
   s.name            = 'logstash-output-opensearch'
-  s.version         = '2.1.1'
+  s.version         = '2.1.1.1'
 
   s.licenses        = ['Apache-2.0']
   s.summary         = "Stores logs in OpenSearch"
@@ -21,7 +21,7 @@ Gem::Specification.new do |s|
   s.homepage        = "https://opensearch.org/"
   s.require_paths = ["lib"]
 
-  s.platform = RUBY_PLATFORM
+  s.platform = 'java'
 
   # Files
   s.files = Dir["lib/**/*","spec/**/*","*.gemspec","*.md","Gemfile","LICENSE","NOTICE", "vendor/jar-dependencies/**/*.jar", "vendor/jar-dependencies/**/*.rb", "VERSION", "docs/**/*"]
